@@ -166,28 +166,47 @@
     const file = tiler.fileName(name, T, new Date());
     $('done').hidden = true;
     const t0 = performance.now();
+    const isPdf = st.src.kind === 'pdf';
+    // 进度后面一直显示「已几秒」：老师看得出程序还在动，没有当掉
+    let stage = '';
+    const secs = () => ((performance.now() - t0) / 1000).toFixed(0);
+    const show = s => { if (s != null) stage = s; prog.textContent = `${stage}（已 ${secs()} 秒）`; };
+    const ticker = setInterval(show, 1000);
+    let slow = null;
     try {
-      prog.textContent = st.src.kind === 'pdf' ? '把 PDF 转成图片…（大海报要十几秒）' : '准备中…';
+      show('准备中…');
       await App.wait(30);
+      const mem = navigator.deviceMemory ? `，电脑内存约 ${navigator.deviceMemory} GB 以上` : '';
+      if (isPdf) {
+        const z = tiler.pdfRenderSize(T.W, T.H, st.src.ratio);
+        App.log('info', `开始导出：${file}，${T.n} 张 ${T.paperLabel}（${T.rows} 排 × ${T.cols} 张），PDF 按 ${z.dpi} dpi 转成图片（${z.w} × ${z.h} 像素）${mem}`);
+        show('把 PDF 转成图片，大海报要几十秒…');
+        // 转太久写一笔日志：卡住时看日志就知道停在这一步
+        slow = setTimeout(() => App.log('warn', `PDF 转成图片 2 分钟还没好（${z.w} × ${z.h} 像素）`), 120000);
+      } else {
+        App.log('info', `开始导出：${file}，${T.n} 张 ${T.paperLabel}（${T.rows} 排 × ${T.cols} 张），图片 ${st.src.pxW} × ${st.src.pxH} 像素${mem}`);
+      }
       const src = await st.src.full(T.W, T.H);
+      clearTimeout(slow);
+      if (isPdf) App.log('info', `PDF 转成图片完成（${secs()} 秒）`);
       const L = tiler.layout(T, tiler.pageScale(src.dpi));
       const pages = [];
       for (const t of L.tiles) {
-        prog.textContent = `切第 ${pages.length + 1} / ${T.n} 张…`;
+        show(`切第 ${pages.length + 1} / ${T.n} 张…`);
         let cv = App.render.page(src, T, L, t, name);
         const blob = await jpg(cv);
         cv.width = cv.height = 0; cv = null;   // 切完就丢
         pages.push({ bytes: new Uint8Array(await blob.arrayBuffer()), w: L.pageW, h: L.pageH });
       }
       st.src.release();
-      prog.textContent = '组合 PDF…';
+      show('组合 PDF…');
       const out = tiler.pdf(pages, `${name}（${T.paperLabel} ${tiler.MODES[T.mode]}）`, tiler.pt(T.pw), tiler.pt(T.ph));
       pages.length = 0;
-      const secs = ((performance.now() - t0) / 1000).toFixed(1);
+      const used = ((performance.now() - t0) / 1000).toFixed(1);
       const what = `${T.n} 张 ${T.paperLabel}（${T.land ? '横放' : '直放'}，${T.rows} 排 × ${T.cols} 张），${mb(out.size)}`;
       let saved = null, why = '';
       if (st.info.canSave) {
-        prog.textContent = '保存到 output 文件夹…';
+        show('保存到 output 文件夹…');
         try {
           saved = await api('/api/save?name=' + encodeURIComponent(file), {
             method: 'POST', body: out, headers: { 'Content-Type': 'application/pdf' }, timeout: 180000, retries: 2,
@@ -195,14 +214,17 @@
         } catch (e) { why = e.message; }
       }
       if (!saved) download(out, file);
+      clearInterval(ticker);
       prog.textContent = '';
       showDone(saved, file, what, why);
-      App.log('info', `导出完成：${file}，${what}，用时 ${secs} 秒${saved ? '' : '（浏览器下载）'}`);
+      App.log('info', `导出完成：${file}，${what}，用时 ${used} 秒${saved ? '' : '（浏览器下载）'}`);
     } catch (e) {
+      clearInterval(ticker); clearTimeout(slow);
       prog.innerHTML = `<span class="bad">导出失败：${esc(e.message)}</span><br><span class="muted">详细情况看 logs 文件夹里的日志，发给维护的人。</span>`;
       App.log('error', `导出失败：${file}（${e && e.message}）`);
       try { st.src.release(); } catch (x) { /* 已经放掉了 */ }
     } finally {
+      clearInterval(ticker); clearTimeout(slow);
       st.busy = false; refresh();
     }
   }

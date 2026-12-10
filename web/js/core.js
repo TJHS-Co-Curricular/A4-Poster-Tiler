@@ -48,5 +48,11 @@
       .catch(() => {});
   }
 
+  // 网页没接住的错误也写进日志（最多 20 条，免得洗版）
+  let errs = 0;
+  const logErr = what => { if (errs++ < 20) log('error', `网页出错：${what}`); };
+  window.addEventListener('error', e => logErr(`${e.message}（${String(e.filename || '').split('/').pop()}:${e.lineno}）`));
+  window.addEventListener('unhandledrejection', e => logErr(String((e.reason && (e.reason.message || e.reason)) || e.reason)));
+
   App.$ = $; App.esc = esc; App.api = api; App.log = log; App.mb = mb; App.wait = wait;
 })((window.App = window.App || {}));
