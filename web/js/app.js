@@ -124,7 +124,7 @@
   async function pick(file) {
     if (!file || st.busy) return;
     $('dropMain').textContent = `正在读取 ${file.name}…`;
-    $('dropSub').textContent = App.source.isPdf(file) ? '第一次读 PDF 要几秒' : '大图片要几秒';
+    $('dropSub').textContent = App.source.isPdf(file) ? '读 PDF，复杂的海报要十几秒' : '大图片要几秒';
     try {
       const src = await App.source.open(file);
       if (st.src) st.src.release();
@@ -136,7 +136,7 @@
       if (!$('name').value.trim()) $('name').value = file.name.replace(/\.[^.]+$/, '').slice(0, 40);
       if ($('lock').checked) lockFrom('w');
       $('done').hidden = true;
-      App.log('info', `选了文件 ${file.name}（${src.kind === 'image' ? `${src.pxW}×${src.pxH} 像素` : `PDF ${src.pages} 页`}，${mb(file.size)}）`);
+      App.log('info', `选了文件 ${file.name}（${src.kind === 'image' ? `${src.pxW}×${src.pxH} 像素` : `PDF ${src.pages} 页，${src.engine === 'windows' ? 'Windows 引擎' : 'pdf.js'}`}，${mb(file.size)}）`);
     } catch (e) {
       $('dropMain').textContent = '点这里选图片，或把文件拖进来';
       $('dropSub').innerHTML = `<span class="bad">${esc(e.message)}</span>`;
@@ -179,7 +179,7 @@
       const mem = navigator.deviceMemory ? `，电脑内存约 ${navigator.deviceMemory} GB 以上` : '';
       if (isPdf) {
         const z = tiler.pdfRenderSize(T.W, T.H, st.src.ratio);
-        App.log('info', `开始导出：${file}，${T.n} 张 ${T.paperLabel}（${T.rows} 排 × ${T.cols} 张），PDF 按 ${z.dpi} dpi 转成图片（${z.w} × ${z.h} 像素）${mem}`);
+        App.log('info', `开始导出：${file}，${T.n} 张 ${T.paperLabel}（${T.rows} 排 × ${T.cols} 张），PDF 按 ${z.dpi} dpi 转成图片（${z.w} × ${z.h} 像素，${st.src.engine === 'windows' ? 'Windows 引擎' : 'pdf.js'}）${mem}`);
         show('把 PDF 转成图片，大海报要几十秒…');
         // 转太久写一笔日志：卡住时看日志就知道停在这一步
         slow = setTimeout(() => App.log('warn', `PDF 转成图片 2 分钟还没好（${z.w} × ${z.h} 像素）`), 120000);

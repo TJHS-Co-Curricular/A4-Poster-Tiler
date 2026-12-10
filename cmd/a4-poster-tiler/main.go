@@ -139,6 +139,8 @@ func main() {
 		Log:        log,
 		Web:        webRoot,
 		OpenFolder: platform.OpenFolder,
+		CacheDir:   layout.Cache,
+		RenderPDF:  platform.RenderPDF,
 		OnQuit: func() {
 			time.Sleep(200 * time.Millisecond)
 			exit(0, "收到结束指令，程序结束。")

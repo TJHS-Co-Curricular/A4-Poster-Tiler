@@ -13,7 +13,8 @@
 |---|---|
 | 服务端 | Go 1.22+，只用标准库（`cmd/a4-poster-tiler` + `internal/`） |
 | 前端 | 原生 HTML / CSS / JS，命名空间 `App` |
-| 第三方 | pdf.js 6.5.438 legacy build（`web/vendor/pdfjs/`，Apache-2.0，维护者同意 2026-11-26） |
+| PDF 转图片 | 先用 Windows 自带的 PDF 引擎（Windows.Data.Pdf，经 powershell.exe，维护者同意 2026-12-10）；不行才用 pdf.js |
+| 第三方 | pdf.js 6.5.438 legacy build（`web/vendor/pdfjs/`，Apache-2.0，维护者同意 2026-11-26），现在只当备用 |
 | 测试 | `go test ./...` + `node --test tests/`（`build.bat` 两个都跑） |
 | 默认端口 | 5030 |
 | exe 大小 | 约 9 MB |
@@ -23,10 +24,11 @@
 ```
 cmd/a4-poster-tiler/main.go   F1 启动：横幅、端口顺延、单一执行个体、独立窗口、关窗自动结束
 internal/settings/            F3 读 config.ini（只补不改）
-internal/server/              F9/F11 路由：网页、/api/save（存 PDF）、/api/log
+internal/server/              F9/F11 路由：网页、/api/save（存 PDF）、/api/pdf-image（PDF 转图片）、/api/log
+internal/platform/pdf_windows.go  F5 用 Windows 的 PDF 引擎把第 1 页转成 PNG（内嵌 PowerShell 脚本，只能写 ASCII）
 web/js/tiler.js               ★ F6 切图规则：张数、位置、剪裁线、文字、文件名、PDF（Node 测试直接载入）
 web/js/render.js              F10 画一张纸、示意图
-web/js/source.js              F5 读图片 / PDF
+web/js/source.js              F5 读图片 / PDF（先 /api/pdf-image，失败才用 pdf.js）
 web/js/app.js                 页面
 web/js/console.js             「控制台」面板、心跳
 tests/tiler.test.js           ★ 规则测试（检查数字表）
@@ -36,14 +38,18 @@ build/windows/app.ico         exe 图标；换成自己的 .ico 再打包即可�
 tests/structure_test.go       结构测试
 ```
 
-**切图、画线、组 PDF 都在浏览器做**；服务端只提供网页、存 PDF、记日志。
+**切图、画线、组 PDF 都在浏览器做**；服务端只提供网页、把 PDF 转成图片、存 PDF、记日志。
 
 ## 4. 领域知识
 
 - 坐标单位 mm；画到纸上用「页面像素」s = 每 mm 几个像素（照图片 dpi，夹在 150 ~ 300 dpi）。
 - 整张海报先对齐到像素格，每张从整数像素开始切 → 相邻两张重叠那一条是同一批像素（测试锁住）。
 - 图片比例和成品尺寸不同时会拉伸（页面会提示压扁多少%）。
-- PDF 输入：第 1 页按成品 200 dpi 转成图片（太大时降低，画布上限 16384 边 / 1.2 亿像素）。没有附 cmaps / 标准字体：没内嵌字体的 PDF 文字可能显示不对。
+- PDF 输入：第 1 页按成品 200 dpi 转成图片（太大时降低，画布上限 16384 边 / 1.2 亿像素）。
+  - 先由程序用 Windows 自带的 PDF 引擎转（`/api/pdf-image`，回传 PNG；PDF 和 PNG 只暂存在 `cache/`，回传后马上删）。
+  - pdf.js 只当备用（不是 Windows、PDF 有密码、Windows 转失败）。透明图层很多的海报（Canva / Illustrator）pdf.js 极慢：
+    2026-12-10 实测一份 139 MB、上万个透明图层的布告栏 PDF，pdf.js 转 1600 宽要 74 秒、整张转不完；Windows 引擎整张 15213 × 7867 只要 19 秒。
+  - pdf.js 没有附 cmaps / 标准字体：没内嵌字体的 PDF 文字可能显示不对。
 
 ## 5. 已确认的规则
 

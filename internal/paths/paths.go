@@ -23,6 +23,7 @@ type Layout struct {
 	Root   string
 	Config string
 	Logs   string
+	Cache  string // 可以随时删除的暂存（PDF 转图片时的临时文件，用完就删）
 }
 
 // Detect 找出运行时文件夹：环境变量优先，否则是 exe 所在的文件夹。
@@ -42,6 +43,7 @@ func At(root string) Layout {
 		Root:   root,
 		Config: filepath.Join(root, "config"),
 		Logs:   filepath.Join(root, "logs"),
+		Cache:  filepath.Join(root, "cache"),
 	}
 }
 

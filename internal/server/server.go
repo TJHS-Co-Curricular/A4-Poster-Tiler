@@ -8,6 +8,7 @@
 //	GET  /api/info     版本号、白边 / 重叠设置、能不能保存到这台电脑
 //	POST /api/save     把 PDF 存进 output/（?name=文件名.pdf；同名覆盖，所以重送安全）
 //	POST /api/open-output  用文件管理器打开 output/（只接受本机）
+//	POST /api/pdf-image?w=&h=  收到 PDF，用 Windows 的 PDF 引擎把第 1 页转成 PNG 回传（h = 0 照比例）
 //	POST /api/log      网页回报的事件（导出完成 / 失败），写进日志
 //	GET  /api/console  「控制台」：程序窗口最近的内容（只接受本机）
 //	POST /api/open-logs  打开 logs 文件夹（只接受本机）
@@ -19,16 +20,20 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"image/png"
 	"io"
 	"io/fs"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -50,6 +55,12 @@ type Server struct {
 	Web        fs.FS                  // 网页文件
 	OpenFolder func(dir string) error // 打开文件夹（测试时可以换掉）
 	OnQuit     func()                 // 收到 /__quit、/api/quit 时调用
+	CacheDir   string                 // 暂存文件夹（PDF 转图片时用，用完就删）
+	// RenderPDF 把 PDF 第 1 页转成 w × h 的 PNG（h = 0 照比例），回传页数和第 1 页大小（pt）。
+	// 没有（nil）或失败时，网页改用 pdf.js。
+	RenderPDF func(ctx context.Context, pdfPath, outPath string, w, h int) (pages int, wPt, hPt float64, err error)
+
+	pdfMu sync.Mutex // 一次只转一个 PDF（大海报很吃内存）
 
 	lastPing atomic.Int64 // 最后一次心跳（unix 毫秒）；0 = 还没有页面连上
 	lastBye  atomic.Int64 // 最后一次「窗口关掉了」（unix 毫秒）
@@ -78,6 +89,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/info", s.info)
 	mux.HandleFunc("/api/save", s.save)
 	mux.HandleFunc("/api/open-output", s.openOutput)
+	mux.HandleFunc("/api/pdf-image", s.pdfImage)
 	mux.HandleFunc("/api/log", s.clientLog)
 	mux.HandleFunc("/api/console", s.console)
 	mux.HandleFunc("/api/open-logs", s.openLogs)
@@ -205,6 +217,103 @@ func (s *Server) save(w http.ResponseWriter, r *http.Request) {
 	}
 	s.Log.Infof("已保存 %s（%.1f MB）← %s", dst, float64(len(body))/1048576, who)
 	writeJSON(w, http.StatusOK, map[string]any{"file": name, "path": dst, "size": len(body)})
+}
+
+// PDFTimeout 是一次 PDF 转图片最多等多久。
+const PDFTimeout = 10 * time.Minute
+
+// pdfImage：网页送来 PDF，用 Windows 的 PDF 引擎把第 1 页转成 PNG 回传。
+// 标头 X-Pdf-Pages、X-Pdf-Width、X-Pdf-Height（第 1 页大小，pt）。失败时回 JSON 错误，网页改用 pdf.js。
+// PDF 和 PNG 只暂存在 cache/ 里，回传后马上删掉。
+func (s *Server) pdfImage(w http.ResponseWriter, r *http.Request) {
+	if !s.writeOK(w, r) {
+		return
+	}
+	if s.RenderPDF == nil || s.CacheDir == "" {
+		writeJSON(w, http.StatusNotImplemented, map[string]any{"error": "这台电脑没有 Windows 的 PDF 引擎"})
+		return
+	}
+	q := r.URL.Query()
+	pw, err1 := strconv.Atoi(q.Get("w"))
+	ph, err2 := strconv.Atoi(q.Get("h"))
+	if err1 != nil || err2 != nil || pw < 1 || pw > 16384 || ph < 0 || ph > 16384 || pw*ph > 130e6 {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "图片大小不对"})
+		return
+	}
+	body, err := io.ReadAll(io.LimitReader(r.Body, MaxPDF+1))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "接收 PDF 中断"})
+		return
+	}
+	if len(body) > MaxPDF {
+		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"error": "PDF 超过 1 GB"})
+		return
+	}
+	if !strings.HasPrefix(string(body[:min(len(body), 5)]), "%PDF-") {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "收到的不是 PDF"})
+		return
+	}
+
+	s.pdfMu.Lock()
+	defer s.pdfMu.Unlock()
+	cleanOldTemp(s.CacheDir)
+	if err := os.MkdirAll(s.CacheDir, 0o755); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "无法建立 cache 文件夹：" + err.Error()})
+		return
+	}
+	dir, err := os.MkdirTemp(s.CacheDir, "pdf-")
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "无法建立暂存文件夹：" + err.Error()})
+		return
+	}
+	defer os.RemoveAll(dir)
+	in, out := filepath.Join(dir, "in.pdf"), filepath.Join(dir, "out.png")
+	if err := os.WriteFile(in, body, 0o644); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "无法暂存 PDF：" + err.Error()})
+		return
+	}
+	body = nil
+
+	t0 := time.Now()
+	ctx, cancel := context.WithTimeout(r.Context(), PDFTimeout)
+	defer cancel()
+	pages, wPt, hPt, err := s.RenderPDF(ctx, in, out, pw, ph)
+	if err != nil {
+		s.Log.Warnf("PDF 转图片失败（%d × %d，%.1f 秒）：%v ← %s", pw, ph, time.Since(t0).Seconds(), err, whoOf(r))
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	f, err := os.Open(out)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "转好的图片读不到：" + err.Error()})
+		return
+	}
+	defer f.Close()
+	st, _ := f.Stat()
+	if ph == 0 { // 照比例算的高度：从 PNG 读出来，日志才写得清楚
+		if cfg, err := png.DecodeConfig(f); err == nil {
+			ph = cfg.Height
+		}
+		f.Seek(0, io.SeekStart)
+	}
+	s.Log.Infof("PDF 转成图片（Windows 引擎）：%d × %d 像素，%.1f MB，%.1f 秒 ← %s", pw, ph, float64(st.Size())/1048576, time.Since(t0).Seconds(), whoOf(r))
+	h := w.Header()
+	h.Set("Content-Type", "image/png")
+	h.Set("Content-Length", strconv.FormatInt(st.Size(), 10))
+	h.Set("X-Pdf-Pages", strconv.Itoa(pages))
+	h.Set("X-Pdf-Width", strconv.FormatFloat(wPt, 'f', 3, 64))
+	h.Set("X-Pdf-Height", strconv.FormatFloat(hPt, 'f', 3, 64))
+	io.Copy(w, f)
+}
+
+// cleanOldTemp 删掉上次没删干净的暂存（例如程序中途被关掉），超过 1 小时的才删。
+func cleanOldTemp(cache string) {
+	old, _ := filepath.Glob(filepath.Join(cache, "pdf-*"))
+	for _, d := range old {
+		if st, err := os.Stat(d); err == nil && time.Since(st.ModTime()) > time.Hour {
+			os.RemoveAll(d)
+		}
+	}
 }
 
 func (s *Server) openOutput(w http.ResponseWriter, r *http.Request) {
